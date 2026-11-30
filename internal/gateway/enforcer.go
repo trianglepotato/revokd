@@ -84,7 +84,7 @@ func newRelayEnforcer(cfg relayConfig, store *policy.Store, leaseValid func() bo
 	}
 }
 
-func (e *relayEnforcer) Start(ctx context.Context) error {
+func (e *relayEnforcer) Start(_ context.Context) error {
 	ln, err := net.Listen("tcp", e.cfg.Listen)
 	if err != nil {
 		return err

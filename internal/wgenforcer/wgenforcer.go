@@ -46,7 +46,7 @@ func (e *Enforcer) RegisterPeer(sessionID string, key PeerKey, tunnelIP net.IP) 
 }
 
 // Start is a no-op: there is no listener to start.
-func (e *Enforcer) Start(ctx context.Context) error { return nil }
+func (e *Enforcer) Start(_ context.Context) error { return nil }
 
 // Addr is empty: this enforcer has no data-plane address of its own.
 func (e *Enforcer) Addr() string { return "" }
