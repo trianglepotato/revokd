@@ -1,26 +1,24 @@
 // Package gateway is the data-plane enforcement point.
 //
-// It relays client TCP connections to a protected upstream, tracks every live
-// connection (flow) per session, and counts the bytes each session moves. When
-// an authenticated revoke arrives on the control channel it rejects new
-// connections for that session AND closes the flows that are already open —
-// token expiry alone does neither.
+// It tracks each session's policy and drives an Enforcer that admits/moves
+// traffic and can cut a session off. When an authenticated revoke arrives
+// on the control channel it rejects new connections for that session AND
+// closes the flows that are already open — token expiry alone does
+// neither.
 //
-// This prototype enforces at the TCP-relay layer. On a WireGuard gateway the
-// same Enforcer interface maps to: remove the peer (wgctrl), drop the peer's
-// tunnel IP in nftables, and delete its conntrack entries.
+// The default Enforcer is a TCP relay (see enforcer.go), used by the demo
+// and tests. On a real WireGuard gateway, the same interface maps to
+// removing the peer (wgctrl), dropping its tunnel IP in nftables, and
+// deleting its conntrack entries.
 package gateway
 
 import (
-	"bufio"
 	"context"
-	"crypto/hmac"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,40 +30,33 @@ import (
 
 // Config configures a gateway.
 type Config struct {
-	ID          string
-	Listen      string // data-plane listen address
-	Upstream    string // protected resource
-	Control     string // control-plane address
-	Key         []byte // control-channel MAC key
-	TokenKey    []byte // session-token key
-	LeaseTTL    time.Duration
-	ReportEvery time.Duration
-	Logger      *log.Logger
-}
-
-type flow struct {
-	client, upstream net.Conn
-	once             sync.Once
-}
-
-func (f *flow) close() {
-	f.once.Do(func() {
-		_ = f.client.Close()
-		_ = f.upstream.Close()
-	})
+	ID       string
+	Listen   string // data-plane listen address (relay enforcer only)
+	Upstream string // protected resource (relay enforcer only)
+	// ControlAddrs is tried in order: the first reachable address becomes
+	// the active control connection. On failure or lease loss the gateway
+	// moves to the next address (wrapping around), so a primary/standby
+	// control plane pair can be listed as [primary, standby].
+	ControlAddrs []string
+	Key          []byte // control-channel MAC key
+	TokenKey     []byte // session-token key (relay enforcer only)
+	LeaseTTL     time.Duration
+	ReportEvery  time.Duration
+	Logger       *log.Logger
+	// Enforcer overrides the default TCP-relay data plane. Leave nil to
+	// get the relay (what the demo and tests use); set it to drive a real
+	// backend such as WireGuard peer removal + nftables + conntrack
+	// instead, in which case Listen/Upstream/TokenKey are ignored.
+	Enforcer Enforcer
 }
 
 // Gateway is one data-plane node. Several gateways run Active-Active behind
 // the same control plane.
 type Gateway struct {
-	cfg   Config
-	store *policy.Store
-	ln    net.Listener
-	ctrl  *envelope.Conn
-
-	mu       sync.Mutex
-	flows    map[string]map[*flow]struct{}
-	counters map[string]*atomic.Int64
+	cfg      Config
+	store    *policy.Store
+	enforcer Enforcer
+	ctrl     atomic.Pointer[envelope.Conn] // the current active control connection, if any
 
 	lastHB atomic.Int64 // unix nanos of last authenticated heartbeat
 }
@@ -81,222 +72,128 @@ func New(cfg Config) *Gateway {
 	if cfg.Logger == nil {
 		cfg.Logger = log.New(io.Discard, "", 0)
 	}
-	return &Gateway{
-		cfg:      cfg,
-		store:    policy.NewStore(),
-		flows:    map[string]map[*flow]struct{}{},
-		counters: map[string]*atomic.Int64{},
+	g := &Gateway{cfg: cfg, store: policy.NewStore(), enforcer: cfg.Enforcer}
+	if g.enforcer == nil {
+		g.enforcer = newRelayEnforcer(relayConfig{
+			Listen: cfg.Listen, Upstream: cfg.Upstream, TokenKey: cfg.TokenKey, Logger: cfg.Logger,
+		}, g.store, g.leaseValid)
 	}
+	return g
 }
 
-// Start opens the data-plane listener and the control channel.
+// Start starts the enforcer's data plane and connects to the first
+// reachable control-plane address.
 func (g *Gateway) Start(ctx context.Context) error {
-	ln, err := net.Listen("tcp", g.cfg.Listen)
-	if err != nil {
+	if len(g.cfg.ControlAddrs) == 0 {
+		return errors.New("gateway: no ControlAddrs configured")
+	}
+	if err := g.enforcer.Start(ctx); err != nil {
 		return err
 	}
-	g.ln = ln
-	c, err := net.DialTimeout("tcp", g.cfg.Control, 2*time.Second)
-	if err != nil {
-		_ = ln.Close()
-		return fmt.Errorf("dial control: %w", err)
+	ready := make(chan struct{})
+	go g.connectLoop(ctx, ready)
+	select {
+	case <-ready:
+	case <-time.After(3 * time.Second):
+		g.enforcer.Close()
+		return fmt.Errorf("dial control: no address reachable within 3s: %v", g.cfg.ControlAddrs)
 	}
-	g.ctrl = envelope.NewConn(c, g.cfg.Key)
-	if err := g.ctrl.Send(control.TypeHello, control.Hello{GatewayID: g.cfg.ID}); err != nil {
-		return err
-	}
-	go g.controlLoop()
 	go g.reportLoop(ctx)
-	go g.acceptLoop()
 	go func() { <-ctx.Done(); g.Close() }()
 	return nil
 }
 
-// Addr is the data-plane address.
-func (g *Gateway) Addr() string { return g.ln.Addr().String() }
-
-// Close stops the gateway and drops every flow.
-func (g *Gateway) Close() {
-	if g.ln != nil {
-		_ = g.ln.Close()
-	}
-	if g.ctrl != nil {
-		_ = g.ctrl.Close()
-	}
-	g.mu.Lock()
-	all := g.flows
-	g.flows = map[string]map[*flow]struct{}{}
-	g.mu.Unlock()
-	for _, fs := range all {
-		for f := range fs {
-			f.close()
+// connectLoop maintains exactly one authenticated connection to a control
+// plane at a time. It cycles through cfg.ControlAddrs on dial failure or
+// once the active connection drops (lease loss, control-plane crash,
+// promotion elsewhere), retrying forever until ctx is cancelled. ready is
+// closed the first time any address is reached, so Start can return once
+// this gateway is reachable by some control plane.
+func (g *Gateway) connectLoop(ctx context.Context, ready chan struct{}) {
+	var closeReady sync.Once
+	for i := 0; ; i++ {
+		select {
+		case <-ctx.Done():
+			return
+		default:
 		}
+		addr := g.cfg.ControlAddrs[i%len(g.cfg.ControlAddrs)]
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			g.cfg.Logger.Printf("gateway %s: dial control %s: %v", g.cfg.ID, addr, err)
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		cc := envelope.NewConn(c, g.cfg.Key)
+		if err := cc.Send(control.TypeHello, control.Hello{GatewayID: g.cfg.ID}); err != nil {
+			_ = cc.Close()
+			continue
+		}
+		g.ctrl.Store(cc)
+		closeReady.Do(func() { close(ready) })
+		g.controlLoop(cc) // blocks until this connection breaks
+		g.lastHB.Store(0) // lose the lease immediately: fail closed
+	}
+}
+
+// Addr is the data-plane address (relay enforcer only).
+func (g *Gateway) Addr() string { return g.enforcer.Addr() }
+
+// Close stops the gateway, its enforcer, and the active control connection.
+func (g *Gateway) Close() {
+	g.enforcer.Close()
+	if cc := g.ctrl.Load(); cc != nil {
+		_ = cc.Close()
 	}
 }
 
 // Store exposes the local policy view (read-only use).
 func (g *Gateway) Store() *policy.Store { return g.store }
 
+// ActiveFlows returns the number of open flows for a session, if the
+// enforcer tracks flows this way (the default relay enforcer does).
+func (g *Gateway) ActiveFlows(sid string) int {
+	if e, ok := g.enforcer.(*relayEnforcer); ok {
+		return e.ActiveFlows(sid)
+	}
+	return 0
+}
+
 func (g *Gateway) leaseValid() bool {
 	last := g.lastHB.Load()
 	return last != 0 && time.Since(time.Unix(0, last)) <= g.cfg.LeaseTTL
 }
 
-func (g *Gateway) acceptLoop() {
+// controlLoop reads cc until it breaks. The caller (connectLoop) owns
+// reconnect/failover; this just handles one connection's lifetime.
+func (g *Gateway) controlLoop(cc *envelope.Conn) {
 	for {
-		c, err := g.ln.Accept()
-		if err != nil {
-			return
-		}
-		go g.handle(c)
-	}
-}
-
-func deny(c net.Conn, reason string) {
-	_, _ = c.Write([]byte("DENY " + reason + "\n"))
-	_ = c.Close()
-}
-
-// handle runs one client connection. Handshake: "HELLO <session> <token>\n".
-func (g *Gateway) handle(c net.Conn) {
-	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
-	r := bufio.NewReader(c)
-	line, err := r.ReadString('\n')
-	if err != nil {
-		_ = c.Close()
-		return
-	}
-	parts := strings.Fields(line)
-	if len(parts) != 3 || parts[0] != "HELLO" {
-		deny(c, "bad-hello")
-		return
-	}
-	sid, token := parts[1], parts[2]
-	if !hmac.Equal([]byte(token), []byte(control.SessionToken(g.cfg.TokenKey, sid))) {
-		deny(c, "bad-token")
-		return
-	}
-	// Fail closed: a gateway that has lost its control lease cannot learn
-	// about revocations, so it stops admitting new connections.
-	if !g.leaseValid() {
-		deny(c, "control-lease-expired")
-		return
-	}
-	if g.store.Revoked(sid) {
-		deny(c, "revoked")
-		return
-	}
-	up, err := net.DialTimeout("tcp", g.cfg.Upstream, 2*time.Second)
-	if err != nil {
-		deny(c, "upstream-unavailable")
-		return
-	}
-	_ = c.SetReadDeadline(time.Time{})
-
-	f := &flow{client: c, upstream: up}
-	g.addFlow(sid, f)
-	// Close the race between the Revoked check and addFlow: a revoke applied
-	// in between would have missed this flow.
-	if g.store.Revoked(sid) {
-		g.removeFlow(sid, f)
-		f.close()
-		return
-	}
-	if _, err := c.Write([]byte("OK\n")); err != nil {
-		g.removeFlow(sid, f)
-		f.close()
-		return
-	}
-
-	ctr := g.counter(sid)
-	done := make(chan struct{}, 2)
-	go func() { countingCopy(up, r, ctr); done <- struct{}{} }()
-	go func() { countingCopy(c, up, ctr); done <- struct{}{} }()
-	<-done
-	f.close()
-	<-done
-	g.removeFlow(sid, f)
-}
-
-// countingCopy forwards src to dst and adds the bytes to ctr before writing,
-// so the counter reflects what the gateway attempted to forward.
-func countingCopy(dst io.Writer, src io.Reader, ctr *atomic.Int64) {
-	buf := make([]byte, 32*1024)
-	for {
-		n, err := src.Read(buf)
-		if n > 0 {
-			ctr.Add(int64(n))
-			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return
-			}
-		}
-		if err != nil {
-			return
-		}
-	}
-}
-
-func (g *Gateway) addFlow(sid string, f *flow) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.flows[sid] == nil {
-		g.flows[sid] = map[*flow]struct{}{}
-	}
-	g.flows[sid][f] = struct{}{}
-}
-
-func (g *Gateway) removeFlow(sid string, f *flow) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	delete(g.flows[sid], f)
-	if len(g.flows[sid]) == 0 {
-		delete(g.flows, sid)
-	}
-}
-
-func (g *Gateway) counter(sid string) *atomic.Int64 {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	c := g.counters[sid]
-	if c == nil {
-		c = &atomic.Int64{}
-		g.counters[sid] = c
-	}
-	return c
-}
-
-// killSession closes every open flow of a session and returns how many.
-func (g *Gateway) killSession(sid string) int {
-	g.mu.Lock()
-	fs := g.flows[sid]
-	delete(g.flows, sid)
-	g.mu.Unlock()
-	for f := range fs {
-		f.close()
-	}
-	return len(fs)
-}
-
-// ActiveFlows returns the number of open flows for a session.
-func (g *Gateway) ActiveFlows(sid string) int {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return len(g.flows[sid])
-}
-
-func (g *Gateway) controlLoop() {
-	for {
-		env, err := g.ctrl.Recv()
+		env, err := cc.Recv()
 		if err != nil {
 			if !errors.Is(err, net.ErrClosed) {
 				g.cfg.Logger.Printf("gateway %s: control channel lost: %v", g.cfg.ID, err)
 			}
-			g.lastHB.Store(0) // lose the lease immediately: fail closed
 			return
 		}
 		switch env.Type {
 		case control.TypeHeartbeat:
 			g.lastHB.Store(time.Now().UnixNano())
+		case control.TypeSync:
+			var sy control.Sync
+			if err := envelope.Decode(env, &sy); err != nil {
+				continue
+			}
+			snap := make(map[string]policy.SessionState, len(sy.Sessions))
+			for sid, st := range sy.Sessions {
+				snap[sid] = policy.SessionState{Epoch: st.Epoch, Revoked: st.Revoked}
+			}
+			// A gateway reconnecting after a control-channel gap may still
+			// have flows open for a session that was revoked while it was
+			// disconnected; close those now instead of waiting for a fresh
+			// per-session Event that will never be resent.
+			for _, sid := range g.store.ApplySnapshot(snap) {
+				_, _ = g.enforcer.Enforce(sid)
+			}
 		case control.TypeEvent:
 			var ev control.Event
 			if err := envelope.Decode(env, &ev); err != nil {
@@ -307,9 +204,9 @@ func (g *Gateway) controlLoop() {
 			closed := 0
 			// Enforce on the data path before acknowledging.
 			if st == policy.Applied && ev.Action == control.ActionRevoke {
-				closed = g.killSession(ev.SessionID)
+				closed, _ = g.enforcer.Enforce(ev.SessionID)
 			}
-			_ = g.ctrl.Send(control.TypeAck, control.Ack{
+			_ = cc.Send(control.TypeAck, control.Ack{
 				EventID: ev.ID, GatewayID: g.cfg.ID, SessionID: ev.SessionID,
 				Status: string(st), FlowsClosed: closed, AppliedAt: time.Now(),
 			})
@@ -327,18 +224,18 @@ func (g *Gateway) reportLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		g.mu.Lock()
-		snap := make(map[string]int64, len(g.counters))
-		for sid, c := range g.counters {
-			if v := c.Load(); v != last[sid] {
+		snap := map[string]int64{}
+		for sid, v := range g.enforcer.Usage() {
+			if v != last[sid] {
 				snap[sid] = v
 				last[sid] = v
 			}
 		}
-		g.mu.Unlock()
 		if len(snap) == 0 {
 			continue
 		}
-		_ = g.ctrl.Send(control.TypeUsage, control.Usage{GatewayID: g.cfg.ID, At: time.Now(), Sessions: snap})
+		if cc := g.ctrl.Load(); cc != nil {
+			_ = cc.Send(control.TypeUsage, control.Usage{GatewayID: g.cfg.ID, At: time.Now(), Sessions: snap})
+		}
 	}
 }

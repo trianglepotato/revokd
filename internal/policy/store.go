@@ -73,6 +73,53 @@ func (s *Store) Revoked(sessionID string) bool {
 	return e != nil && e.revoked
 }
 
+// SessionState is a point-in-time view of one session's policy, used to
+// bring a gateway that just joined (or a replica) up to date in one shot
+// instead of waiting for the next per-session event.
+type SessionState struct {
+	Epoch   uint64
+	Revoked bool
+}
+
+// Snapshot returns the current state of every session the store knows
+// about.
+func (s *Store) Snapshot() map[string]SessionState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]SessionState, len(s.sessions))
+	for sid, e := range s.sessions {
+		out[sid] = SessionState{Epoch: e.epoch, Revoked: e.revoked}
+	}
+	return out
+}
+
+// ApplySnapshot merges a full snapshot into the store and reports which
+// sessions transitioned to revoked as a result, so a caller with flows
+// already open for those sessions (e.g. a gateway reconnecting after a
+// control-channel gap) can close them. Like Apply, a session already at an
+// equal or newer epoch keeps its local state, so applying a stale snapshot
+// after newer per-event updates is safe.
+func (s *Store) ApplySnapshot(snap map[string]SessionState) (newlyRevoked []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for sid, st := range snap {
+		e := s.sessions[sid]
+		if e == nil {
+			e = &entry{}
+			s.sessions[sid] = e
+		}
+		if st.Epoch > e.epoch {
+			wasRevoked := e.revoked
+			e.epoch = st.Epoch
+			e.revoked = st.Revoked
+			if e.revoked && !wasRevoked {
+				newlyRevoked = append(newlyRevoked, sid)
+			}
+		}
+	}
+	return newlyRevoked
+}
+
 // Epoch returns the current policy epoch for a session.
 func (s *Store) Epoch(sessionID string) uint64 {
 	s.mu.RLock()

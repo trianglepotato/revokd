@@ -22,6 +22,7 @@ const (
 	TypeAck       = "ack"       // gateway -> plane: event applied
 	TypeUsage     = "usage"     // gateway -> plane: per-session byte counters
 	TypeHeartbeat = "heartbeat" // plane -> gateway: lease renewal
+	TypeSync      = "sync"      // plane -> gateway/replica: full session-state snapshot
 )
 
 // Action is the policy change an Event requests.
@@ -48,9 +49,26 @@ type Event struct {
 	ExpiresAt time.Time `json:"expires_at,omitempty"`
 }
 
-// Hello registers a gateway on the control channel.
+// Hello registers a gateway or a standby replica on the control channel.
 type Hello struct {
 	GatewayID string `json:"gateway_id"`
+	// Role is "" (or "gateway") for a data-plane gateway, "replica" for a
+	// standby control plane mirroring this one's decisions.
+	Role string `json:"role,omitempty"`
+}
+
+// Sync carries a full point-in-time snapshot of every session's policy
+// state. The control plane sends it right after a gateway or replica
+// registers, so it learns decisions made before it connected instead of
+// waiting for the next per-session Event to arrive.
+type Sync struct {
+	Sessions map[string]SyncState `json:"sessions"`
+}
+
+// SyncState is the wire shape of one session's state inside a Sync message.
+type SyncState struct {
+	Epoch   uint64 `json:"epoch"`
+	Revoked bool   `json:"revoked"`
 }
 
 // Ack reports how a gateway handled an Event.

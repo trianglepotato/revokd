@@ -93,7 +93,14 @@ func run() error {
 	report := flag.Duration("report", 50*time.Millisecond, "gateway usage report interval")
 	out := flag.String("out", "results.json", "result file")
 	audit := flag.String("audit", "audit.log", "audit log (JSON lines)")
+	ha := flag.Bool("ha", false, "run the control-plane failover scenario instead of the exfiltration scenario")
+	haOut := flag.String("ha-out", "ha-results.json", "result file for -ha")
+	leaseTTL := flag.Duration("lease", 300*time.Millisecond, "gateway control-lease TTL (-ha only)")
 	flag.Parse()
+
+	if *ha {
+		return runHA(*trials, *leaseTTL, *report, *haOut)
+	}
 
 	ctlKey, tokenKey := []byte(idgen.New()), []byte(idgen.New())
 	ctx, cancel := context.WithCancel(context.Background())
@@ -109,16 +116,19 @@ func run() error {
 	}
 	defer af.Close()
 
-	plane := controlplane.New(controlplane.Config{
+	plane, err := controlplane.New(controlplane.Config{
 		Listen: "127.0.0.1:0", Key: ctlKey, Window: *window,
 		ThresholdBytes: *threshold, Audit: af,
 	})
+	if err != nil {
+		return err
+	}
 	if err := plane.Start(ctx); err != nil {
 		return err
 	}
 	mk := func(id string) (*gateway.Gateway, error) {
 		g := gateway.New(gateway.Config{
-			ID: id, Listen: "127.0.0.1:0", Upstream: up.Addr(), Control: plane.Addr(),
+			ID: id, Listen: "127.0.0.1:0", Upstream: up.Addr(), ControlAddrs: []string{plane.Addr()},
 			Key: ctlKey, TokenKey: tokenKey, ReportEvery: *report,
 		})
 		if err := g.Start(ctx); err != nil {

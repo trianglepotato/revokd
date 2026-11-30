@@ -12,11 +12,21 @@ import (
 	"net"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/trianglepotato/revokd/internal/control"
 	"github.com/trianglepotato/revokd/kit/envelope"
 	"github.com/trianglepotato/revokd/kit/idgen"
+)
+
+// Role is whether a Plane is the authoritative decision-maker or a standby
+// mirroring one until promoted.
+type Role int32
+
+const (
+	RolePrimary Role = iota // accepts Usage reports, auto-detects, issues revokes
+	RoleStandby             // mirrors a primary's decisions via Follow; never decides
 )
 
 // Config configures the control plane.
@@ -29,6 +39,8 @@ type Config struct {
 	EventTTL       time.Duration
 	Audit          io.Writer // JSON-lines audit log; nil disables
 	Logger         *log.Logger
+	WALPath        string // append-only decision log; "" disables durability/replication
+	Role           Role   // zero value (RolePrimary) matches single-plane behavior
 }
 
 type sample struct {
@@ -51,22 +63,31 @@ type Record struct {
 
 // Plane is the control plane.
 type Plane struct {
-	cfg Config
-	ln  net.Listener
+	cfg  Config
+	ln   net.Listener
+	wal  *wal
+	role atomic.Int32 // Role; Promote flips it without a broader lock
 
-	mu      sync.Mutex
-	gws     map[string]*envelope.Conn
-	latest  map[string]map[string]int64 // session -> gateway -> cumulative bytes
-	samples map[string][]sample         // session -> totals over time
-	epochs  map[string]uint64
-	revoked map[string]bool
-	pending map[string]*Record
+	// followConn is this plane's current connection to a primary while it is
+	// a standby running Follow. Promote closes it to unblock that loop.
+	followConn atomic.Pointer[envelope.Conn]
+
+	mu       sync.Mutex
+	gws      map[string]*envelope.Conn
+	replicas map[string]*envelope.Conn   // standby planes mirroring this one
+	latest   map[string]map[string]int64 // session -> gateway -> cumulative bytes
+	samples  map[string][]sample         // session -> totals over time
+	epochs   map[string]uint64
+	revoked  map[string]bool
+	pending  map[string]*Record
 
 	records chan Record
 }
 
-// New creates a control plane.
-func New(cfg Config) *Plane {
+// New creates a control plane. If cfg.WALPath is set and already contains a
+// log from a previous run, epochs/revoked are rebuilt from it before New
+// returns, so a restarted primary resumes exactly where it left off.
+func New(cfg Config) (*Plane, error) {
 	if cfg.HeartbeatEvery == 0 {
 		cfg.HeartbeatEvery = 200 * time.Millisecond
 	}
@@ -76,15 +97,68 @@ func New(cfg Config) *Plane {
 	if cfg.Logger == nil {
 		cfg.Logger = log.New(io.Discard, "", 0)
 	}
-	return &Plane{
-		cfg:     cfg,
-		gws:     map[string]*envelope.Conn{},
-		latest:  map[string]map[string]int64{},
-		samples: map[string][]sample{},
-		epochs:  map[string]uint64{},
-		revoked: map[string]bool{},
-		pending: map[string]*Record{},
-		records: make(chan Record, 256),
+	p := &Plane{
+		cfg:      cfg,
+		gws:      map[string]*envelope.Conn{},
+		replicas: map[string]*envelope.Conn{},
+		latest:   map[string]map[string]int64{},
+		samples:  map[string][]sample{},
+		epochs:   map[string]uint64{},
+		revoked:  map[string]bool{},
+		pending:  map[string]*Record{},
+		records:  make(chan Record, 256),
+	}
+	p.role.Store(int32(cfg.Role))
+	if cfg.WALPath != "" {
+		w, err := openWAL(cfg.WALPath)
+		if err != nil {
+			return nil, err
+		}
+		p.wal = w
+		events, err := replayWAL(cfg.WALPath)
+		if err != nil {
+			return nil, err
+		}
+		for _, ev := range events {
+			p.merge(ev.SessionID, ev.Epoch, ev.Action == control.ActionRevoke)
+		}
+	}
+	return p, nil
+}
+
+// Role reports whether this plane is currently primary or standby.
+func (p *Plane) Role() Role { return Role(p.role.Load()) }
+
+// Revoked reports this plane's current view of a session: its own decision
+// if primary, or its mirrored view of the primary it follows if standby.
+func (p *Plane) Revoked(sessionID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.revoked[sessionID]
+}
+
+// merge folds a revoke/restore decision into epochs/revoked, keeping the
+// higher-epoch state for a session. Used both for WAL replay at startup and
+// by a standby applying Sync/Event messages mirrored from its primary.
+func (p *Plane) merge(sid string, epoch uint64, revoked bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if epoch > p.epochs[sid] {
+		p.epochs[sid] = epoch
+		p.revoked[sid] = revoked
+	}
+}
+
+// Promote turns a standby into a primary: it stops mirroring (closing its
+// connection to the old primary, which unblocks Follow) and starts
+// accepting Usage reports and issuing revokes from its already-mirrored
+// epochs/revoked state. When to call this (manual SOC action, a health
+// check timing out on the old primary, ...) is the caller's decision —
+// Promote has no opinion on it.
+func (p *Plane) Promote() {
+	p.role.Store(int32(RolePrimary))
+	if c := p.followConn.Load(); c != nil {
+		_ = c.Close()
 	}
 }
 
@@ -115,6 +189,9 @@ func (p *Plane) Addr() string { return p.ln.Addr().String() }
 // Close stops the control plane and drops every gateway connection.
 func (p *Plane) Close() {
 	_ = p.ln.Close()
+	if p.wal != nil {
+		_ = p.wal.Close()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, c := range p.gws {
@@ -140,6 +217,12 @@ func (p *Plane) WaitGateways(n int, timeout time.Duration) bool {
 	return false
 }
 
+// serveGateway handles one inbound control connection, which is either a
+// data-plane gateway or a standby replica mirroring this plane (Hello.Role
+// == "replica"). Both get registered, synced, and heartbeated the same
+// way; a replica additionally receives every future revoke Event like a
+// gateway would, but is never counted toward ACK bookkeeping and never
+// expected to send Usage or Ack.
 func (p *Plane) serveGateway(c net.Conn) {
 	cc := envelope.NewConn(c, p.cfg.Key)
 	env, err := cc.Recv()
@@ -152,14 +235,26 @@ func (p *Plane) serveGateway(c net.Conn) {
 		_ = c.Close()
 		return
 	}
+	isReplica := h.Role == "replica"
+
 	p.mu.Lock()
-	p.gws[h.GatewayID] = cc
+	if isReplica {
+		p.replicas[h.GatewayID] = cc
+	} else {
+		p.gws[h.GatewayID] = cc
+	}
+	sync := p.syncSnapshotLocked()
 	p.mu.Unlock()
+	_ = cc.Send(control.TypeSync, sync)
 	_ = cc.Send(control.TypeHeartbeat, control.Heartbeat{At: time.Now()})
 
 	defer func() {
 		p.mu.Lock()
-		if p.gws[h.GatewayID] == cc {
+		if isReplica {
+			if p.replicas[h.GatewayID] == cc {
+				delete(p.replicas, h.GatewayID)
+			}
+		} else if p.gws[h.GatewayID] == cc {
 			delete(p.gws, h.GatewayID)
 		}
 		p.mu.Unlock()
@@ -169,6 +264,9 @@ func (p *Plane) serveGateway(c net.Conn) {
 		env, err := cc.Recv()
 		if err != nil {
 			return
+		}
+		if isReplica {
+			continue // a replica only ever reads Sync/Event/Heartbeat; it sends nothing
 		}
 		switch env.Type {
 		case control.TypeUsage:
@@ -190,6 +288,9 @@ func (p *Plane) serveGateway(c net.Conn) {
 // Totals are summed across gateways so a session cannot evade detection by
 // spreading traffic over Active-Active nodes.
 func (p *Plane) onUsage(u control.Usage) {
+	if p.Role() != RolePrimary {
+		return // a standby mirrors decisions; it never decides on its own
+	}
 	now := time.Now()
 	var toRevoke []string
 	p.mu.Lock()
@@ -231,12 +332,40 @@ func (p *Plane) onUsage(u control.Usage) {
 	}
 }
 
+// allTargetsLocked returns every connection that should receive a revoke
+// Event: gateways (which must enforce it and ack) and replicas (which
+// mirror it but never ack). Callers must hold p.mu.
+func (p *Plane) allTargetsLocked() []*envelope.Conn {
+	targets := make([]*envelope.Conn, 0, len(p.gws)+len(p.replicas))
+	for _, c := range p.gws {
+		targets = append(targets, c)
+	}
+	for _, c := range p.replicas {
+		targets = append(targets, c)
+	}
+	return targets
+}
+
+// syncSnapshotLocked builds a Sync message from the current epoch/revoked
+// state. Callers must hold p.mu.
+func (p *Plane) syncSnapshotLocked() control.Sync {
+	out := make(map[string]control.SyncState, len(p.epochs))
+	for sid, epoch := range p.epochs {
+		out[sid] = control.SyncState{Epoch: epoch, Revoked: p.revoked[sid]}
+	}
+	return control.Sync{Sessions: out}
+}
+
 // Revoke revokes a session manually (e.g. from a SOC console or an IdP signal).
 func (p *Plane) Revoke(sessionID, reason string) string {
 	return p.revoke(sessionID, reason, time.Now())
 }
 
 func (p *Plane) revoke(sid, reason string, detectedAt time.Time) string {
+	if p.Role() != RolePrimary {
+		p.cfg.Logger.Printf("ignoring revoke(%s): plane is a standby, not primary", sid)
+		return ""
+	}
 	p.mu.Lock()
 	if p.revoked[sid] && reason == "bulk-transfer-threshold" {
 		p.mu.Unlock()
@@ -256,12 +385,17 @@ func (p *Plane) revoke(sid, reason string, detectedAt time.Time) string {
 		Acks: map[string]control.Ack{},
 	}
 	p.pending[ev.ID] = rec
-	targets := make([]*envelope.Conn, 0, len(p.gws))
-	for _, c := range p.gws {
-		targets = append(targets, c)
-	}
+	targets := p.allTargetsLocked()
 	p.mu.Unlock()
 
+	// Durably record the decision before telling anyone about it: a crash
+	// between these two steps leaves nothing sent and nothing logged,
+	// which is consistent (the in-memory state dies with the process too).
+	if p.wal != nil {
+		if err := p.wal.append(ev); err != nil {
+			p.cfg.Logger.Printf("wal append %s: %v", ev.ID, err)
+		}
+	}
 	for _, c := range targets {
 		if err := c.Send(control.TypeEvent, ev); err != nil {
 			p.cfg.Logger.Printf("send revoke %s: %v", ev.ID, err)
@@ -273,10 +407,7 @@ func (p *Plane) revoke(sid, reason string, detectedAt time.Time) string {
 // Resend re-delivers an event (used to exercise idempotency).
 func (p *Plane) Resend(ev control.Event) {
 	p.mu.Lock()
-	targets := make([]*envelope.Conn, 0, len(p.gws))
-	for _, c := range p.gws {
-		targets = append(targets, c)
-	}
+	targets := p.allTargetsLocked()
 	p.mu.Unlock()
 	for _, c := range targets {
 		_ = c.Send(control.TypeEvent, ev)

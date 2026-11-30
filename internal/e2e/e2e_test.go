@@ -35,17 +35,20 @@ func setup(t *testing.T, threshold int64) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(up.Close)
-	p := controlplane.New(controlplane.Config{
+	p, err := controlplane.New(controlplane.Config{
 		Listen: "127.0.0.1:0", Key: ctlKey,
 		Window: 2 * time.Second, ThresholdBytes: threshold,
 		HeartbeatEvery: 50 * time.Millisecond,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := p.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	mk := func(id string) *gateway.Gateway {
 		g := gateway.New(gateway.Config{
-			ID: id, Listen: "127.0.0.1:0", Upstream: up.Addr(), Control: p.Addr(),
+			ID: id, Listen: "127.0.0.1:0", Upstream: up.Addr(), ControlAddrs: []string{p.Addr()},
 			Key: ctlKey, TokenKey: tokenKey, LeaseTTL: 300 * time.Millisecond,
 			ReportEvery: 20 * time.Millisecond,
 		})
@@ -174,6 +177,103 @@ func TestBadTokenDenied(t *testing.T) {
 	var de *client.DeniedError
 	if !errors.As(err, &de) || de.Reason != "bad-token" {
 		t.Fatalf("want bad-token, got %v", err)
+	}
+}
+
+func TestControlPlaneFailover(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	up, err := upstream.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(up.Close)
+
+	newPlane := func(role controlplane.Role) *controlplane.Plane {
+		p, err := controlplane.New(controlplane.Config{
+			Listen: "127.0.0.1:0", Key: ctlKey, Role: role,
+			Window: 2 * time.Second, ThresholdBytes: 2 << 20,
+			HeartbeatEvery: 50 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	primary := newPlane(controlplane.RolePrimary)
+	standby := newPlane(controlplane.RoleStandby)
+	go standby.Follow(ctx, primary.Addr(), "standby-1")
+
+	mk := func(id string) *gateway.Gateway {
+		g := gateway.New(gateway.Config{
+			ID: id, Listen: "127.0.0.1:0", Upstream: up.Addr(),
+			ControlAddrs: []string{primary.Addr(), standby.Addr()},
+			Key:          ctlKey, TokenKey: tokenKey, LeaseTTL: 300 * time.Millisecond,
+			ReportEvery: 20 * time.Millisecond,
+		})
+		if err := g.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	gwA := mk("gw-a")
+	gwB := mk("gw-b")
+	if !primary.WaitGateways(2, 2*time.Second) {
+		t.Fatal("gateways did not register with primary")
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	primary.Revoke("fo1", "soc-manual")
+	waitRecord(t, primary, "fo1")
+
+	// Wait for the standby to mirror the decision before failing over,
+	// otherwise this test would just be exercising a dead control plane.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !standby.Revoked("fo1") {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !standby.Revoked("fo1") {
+		t.Fatal("standby never mirrored the primary's revoke before failover")
+	}
+
+	primary.Close()
+	standby.Promote()
+	if standby.Role() != controlplane.RolePrimary {
+		t.Fatal("standby did not promote to primary")
+	}
+
+	// Gateways must notice the dead primary, fail over to the standby, and
+	// keep denying the session that was revoked before the primary died.
+	// Both gateways reconnect independently, so poll each rather than
+	// assuming they settle in lockstep.
+	waitRevokedAfterFailover := func(gw *gateway.Gateway, label string) {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			_, _, err := client.Dial(gw.Addr(), "fo1", control.SessionToken(tokenKey, "fo1"), 1024)
+			var de *client.DeniedError
+			if errors.As(err, &de) && de.Reason == "revoked" {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s never denied revoked session fo1 after failover, last err: %v", label, err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	waitRevokedAfterFailover(gwA, "gw-a")
+	waitRevokedAfterFailover(gwB, "gw-b")
+
+	// The promoted standby must also take over fresh auto-detection, not
+	// just mirrored state from before the failover.
+	res, wait := dial(t, gwA, "fo2", 8<<20)
+	rec := waitRecord(t, standby, "fo2")
+	wait()
+	if rec.Reason != "bulk-transfer-threshold" || !res.CutByRemote {
+		t.Fatalf("promoted plane did not auto-revoke a new bulk session: rec=%+v res=%+v", rec, res)
 	}
 }
 
