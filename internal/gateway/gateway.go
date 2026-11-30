@@ -150,14 +150,9 @@ func (g *Gateway) Close() {
 // Store exposes the local policy view (read-only use).
 func (g *Gateway) Store() *policy.Store { return g.store }
 
-// ActiveFlows returns the number of open flows for a session, if the
-// enforcer tracks flows this way (the default relay enforcer does).
-func (g *Gateway) ActiveFlows(sid string) int {
-	if e, ok := g.enforcer.(*relayEnforcer); ok {
-		return e.ActiveFlows(sid)
-	}
-	return 0
-}
+// ActiveFlows returns the number of open flows for a session, per the
+// active Enforcer's own notion of "open" (see Enforcer.ActiveFlows).
+func (g *Gateway) ActiveFlows(sid string) int { return g.enforcer.ActiveFlows(sid) }
 
 func (g *Gateway) leaseValid() bool {
 	last := g.lastHB.Load()
@@ -218,13 +213,14 @@ func (g *Gateway) reportLoop(ctx context.Context) {
 	t := time.NewTicker(g.cfg.ReportEvery)
 	defer t.Stop()
 	last := map[string]int64{}
+	snap := map[string]int64{} // reused across ticks; cc.Send marshals it before we clear it
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
-		snap := map[string]int64{}
+		clear(snap)
 		for sid, v := range g.enforcer.Usage() {
 			if v != last[sid] {
 				snap[sid] = v

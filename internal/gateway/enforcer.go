@@ -35,6 +35,11 @@ type Enforcer interface {
 	// Enforce cuts sessionID off right now and reports how many
 	// connections/flows were closed.
 	Enforce(sessionID string) (closed int, err error)
+	// ActiveFlows reports how many connections/flows sessionID currently
+	// has open (a relay enforcer's live TCP connections; a WireGuard
+	// enforcer has no per-connection concept, so it reports 1 if the
+	// session has a live peer binding, 0 otherwise).
+	ActiveFlows(sessionID string) int
 	// Close stops the enforcer and drops everything it owns.
 	Close()
 }

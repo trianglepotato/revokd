@@ -78,6 +78,19 @@ func (e *Enforcer) Usage() map[string]int64 {
 	return out
 }
 
+// ActiveFlows reports 1 if sessionID currently has a registered peer
+// binding, 0 otherwise. WireGuard has no per-connection concept to count,
+// so a live binding (meaning its traffic is still being admitted) is the
+// closest analog to a relay enforcer's open-flow count.
+func (e *Enforcer) ActiveFlows(sessionID string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, ok := e.bindings[sessionID]; ok {
+		return 1
+	}
+	return 0
+}
+
 // Enforce removes sessionID's WireGuard peer, blocks its tunnel IP in
 // nftables, and flushes its conntrack state. All three are attempted even
 // if an earlier one fails, since each is an independent layer; any

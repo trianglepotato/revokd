@@ -9,6 +9,7 @@
 package wgenforcer
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -18,6 +19,16 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
+
+// mustV4 rejects anything that isn't an IPv4 address. Both BlockIP and
+// FlushIP only support IPv4 tunnel addresses today.
+func mustV4(ip net.IP) (net.IP, error) {
+	v4 := ip.To4()
+	if v4 == nil {
+		return nil, fmt.Errorf("wgenforcer: only IPv4 tunnel addresses are supported, got %s", ip)
+	}
+	return v4, nil
+}
 
 // LinuxConfig configures the real Linux-backed Enforcer.
 type LinuxConfig struct {
@@ -92,9 +103,9 @@ type linuxNFT struct {
 }
 
 func (n *linuxNFT) BlockIP(ip net.IP) error {
-	v4 := ip.To4()
-	if v4 == nil {
-		return fmt.Errorf("wgenforcer: only IPv4 tunnel addresses are supported, got %s", ip)
+	v4, err := mustV4(ip)
+	if err != nil {
+		return err
 	}
 	set, err := n.conn.GetSetByName(n.table, n.setName)
 	if err != nil {
@@ -116,11 +127,10 @@ type linuxConntrack struct {
 // already-open flow through that IP stop being forwarded even though they
 // would otherwise still match an existing entry.
 func (c *linuxConntrack) FlushIP(ip net.IP) error {
-	v4 := ip.To4()
-	if v4 == nil {
-		return fmt.Errorf("wgenforcer: only IPv4 tunnel addresses are supported, got %s", ip)
+	addr, err := mustV4(ip)
+	if err != nil {
+		return err
 	}
-	addr := v4
 	var errs []error
 	if err := c.nfct.Delete(conntrack.Conntrack, conntrack.IPv4, conntrack.Con{
 		Origin: &conntrack.IPTuple{Src: &addr},
@@ -132,8 +142,12 @@ func (c *linuxConntrack) FlushIP(ip net.IP) error {
 	}); err != nil {
 		errs = append(errs, fmt.Errorf("delete by dst: %w", err))
 	}
+	// Either direction may legitimately have nothing to delete (the
+	// tunnel IP might only ever appear as src, or only as dst, in
+	// existing conntrack entries) — only report a failure if neither
+	// delete found anything to act on.
 	if len(errs) == 2 {
-		return fmt.Errorf("flush conntrack for %s: %w / %w", ip, errs[0], errs[1])
+		return errors.Join(errs...)
 	}
 	return nil
 }

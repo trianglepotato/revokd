@@ -6,15 +6,16 @@ import (
 	"time"
 
 	"github.com/trianglepotato/revokd/internal/control"
+	"github.com/trianglepotato/revokd/internal/policy"
 	"github.com/trianglepotato/revokd/kit/envelope"
 )
 
 // Follow connects to a primary's control address as a standby replica and
-// mirrors every Sync/Event it sends into this plane's own epochs/revoked
-// (see merge), without ever acting on Usage or issuing a revoke itself. It
-// reconnects with a short backoff until ctx is cancelled or this plane is
-// promoted (Promote closes the active connection, which unblocks the Recv
-// loop below and lets this method return).
+// mirrors every Sync/Event it sends into this plane's own policy.Store,
+// without ever acting on Usage or issuing a revoke itself. It reconnects
+// with a short backoff until ctx is cancelled or this plane is promoted
+// (Promote closes the active connection, which unblocks the Recv loop below
+// and lets this method return).
 func (p *Plane) Follow(ctx context.Context, primaryAddr, replicaID string) {
 	for p.Role() == RoleStandby {
 		if err := p.followOnce(ctx, primaryAddr, replicaID); err != nil {
@@ -66,14 +67,16 @@ func (p *Plane) followOnce(ctx context.Context, addr, replicaID string) error {
 		case control.TypeSync:
 			var sy control.Sync
 			if envelope.Decode(env, &sy) == nil {
+				snap := make(map[string]policy.SessionState, len(sy.Sessions))
 				for sid, st := range sy.Sessions {
-					p.merge(sid, st.Epoch, st.Revoked)
+					snap[sid] = policy.SessionState{Epoch: st.Epoch, Revoked: st.Revoked}
 				}
+				p.store.ApplySnapshot(snap)
 			}
 		case control.TypeEvent:
 			var ev control.Event
 			if envelope.Decode(env, &ev) == nil {
-				p.merge(ev.SessionID, ev.Epoch, ev.Action == control.ActionRevoke)
+				p.store.Apply(ev, time.Now())
 			}
 		}
 	}

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/trianglepotato/revokd/internal/control"
+	"github.com/trianglepotato/revokd/internal/policy"
 	"github.com/trianglepotato/revokd/kit/envelope"
 	"github.com/trianglepotato/revokd/kit/idgen"
 )
@@ -28,6 +29,22 @@ const (
 	RolePrimary Role = iota // accepts Usage reports, auto-detects, issues revokes
 	RoleStandby             // mirrors a primary's decisions via Follow; never decides
 )
+
+// peerKind distinguishes the two things that register on the control
+// channel: a data-plane gateway (enforces events, sends Usage/Ack) and a
+// standby replica (only mirrors events).
+type peerKind int
+
+const (
+	peerGateway peerKind = iota
+	peerReplica
+)
+
+// peer is one registered control-channel connection.
+type peer struct {
+	conn *envelope.Conn
+	kind peerKind
+}
 
 // Config configures the control plane.
 type Config struct {
@@ -63,29 +80,27 @@ type Record struct {
 
 // Plane is the control plane.
 type Plane struct {
-	cfg  Config
-	ln   net.Listener
-	wal  *wal
-	role atomic.Int32 // Role; Promote flips it without a broader lock
+	cfg   Config
+	ln    net.Listener
+	wal   *wal
+	role  atomic.Int32  // Role; Promote flips it without a broader lock
+	store *policy.Store // this plane's own view of every session's policy
 
 	// followConn is this plane's current connection to a primary while it is
 	// a standby running Follow. Promote closes it to unblock that loop.
 	followConn atomic.Pointer[envelope.Conn]
 
-	mu       sync.Mutex
-	gws      map[string]*envelope.Conn
-	replicas map[string]*envelope.Conn   // standby planes mirroring this one
-	latest   map[string]map[string]int64 // session -> gateway -> cumulative bytes
-	samples  map[string][]sample         // session -> totals over time
-	epochs   map[string]uint64
-	revoked  map[string]bool
-	pending  map[string]*Record
+	mu      sync.Mutex
+	peers   map[string]peer             // id -> connection + kind (gateway or replica)
+	latest  map[string]map[string]int64 // session -> gateway -> cumulative bytes
+	samples map[string][]sample         // session -> totals over time
+	pending map[string]*Record
 
 	records chan Record
 }
 
 // New creates a control plane. If cfg.WALPath is set and already contains a
-// log from a previous run, epochs/revoked are rebuilt from it before New
+// log from a previous run, policy state is rebuilt from it before New
 // returns, so a restarted primary resumes exactly where it left off.
 func New(cfg Config) (*Plane, error) {
 	if cfg.HeartbeatEvery == 0 {
@@ -98,15 +113,13 @@ func New(cfg Config) (*Plane, error) {
 		cfg.Logger = log.New(io.Discard, "", 0)
 	}
 	p := &Plane{
-		cfg:      cfg,
-		gws:      map[string]*envelope.Conn{},
-		replicas: map[string]*envelope.Conn{},
-		latest:   map[string]map[string]int64{},
-		samples:  map[string][]sample{},
-		epochs:   map[string]uint64{},
-		revoked:  map[string]bool{},
-		pending:  map[string]*Record{},
-		records:  make(chan Record, 256),
+		cfg:     cfg,
+		store:   policy.NewStore(),
+		peers:   map[string]peer{},
+		latest:  map[string]map[string]int64{},
+		samples: map[string][]sample{},
+		pending: map[string]*Record{},
+		records: make(chan Record, 256),
 	}
 	p.role.Store(int32(cfg.Role))
 	if cfg.WALPath != "" {
@@ -120,7 +133,13 @@ func New(cfg Config) (*Plane, error) {
 			return nil, err
 		}
 		for _, ev := range events {
-			p.merge(ev.SessionID, ev.Epoch, ev.Action == control.ActionRevoke)
+			// Replaying our own prior decisions, not receiving a possibly-
+			// stale message over the wire: the delivery staleness window
+			// (ExpiresAt) guards against acting on a stale command from
+			// another node, not against recovering our own authoritative
+			// history after a restart.
+			ev.ExpiresAt = time.Time{}
+			p.store.Apply(ev, time.Now())
 		}
 	}
 	return p, nil
@@ -131,30 +150,14 @@ func (p *Plane) Role() Role { return Role(p.role.Load()) }
 
 // Revoked reports this plane's current view of a session: its own decision
 // if primary, or its mirrored view of the primary it follows if standby.
-func (p *Plane) Revoked(sessionID string) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.revoked[sessionID]
-}
-
-// merge folds a revoke/restore decision into epochs/revoked, keeping the
-// higher-epoch state for a session. Used both for WAL replay at startup and
-// by a standby applying Sync/Event messages mirrored from its primary.
-func (p *Plane) merge(sid string, epoch uint64, revoked bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if epoch > p.epochs[sid] {
-		p.epochs[sid] = epoch
-		p.revoked[sid] = revoked
-	}
-}
+func (p *Plane) Revoked(sessionID string) bool { return p.store.Revoked(sessionID) }
 
 // Promote turns a standby into a primary: it stops mirroring (closing its
 // connection to the old primary, which unblocks Follow) and starts
 // accepting Usage reports and issuing revokes from its already-mirrored
-// epochs/revoked state. When to call this (manual SOC action, a health
-// check timing out on the old primary, ...) is the caller's decision —
-// Promote has no opinion on it.
+// policy state. When to call this (manual SOC action, a health check
+// timing out on the old primary, ...) is the caller's decision — Promote
+// has no opinion on it.
 func (p *Plane) Promote() {
 	p.role.Store(int32(RolePrimary))
 	if c := p.followConn.Load(); c != nil {
@@ -186,7 +189,7 @@ func (p *Plane) Start(ctx context.Context) error {
 // Addr is the control-channel address.
 func (p *Plane) Addr() string { return p.ln.Addr().String() }
 
-// Close stops the control plane and drops every gateway connection.
+// Close stops the control plane and drops every peer connection.
 func (p *Plane) Close() {
 	_ = p.ln.Close()
 	if p.wal != nil {
@@ -194,20 +197,21 @@ func (p *Plane) Close() {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, c := range p.gws {
-		_ = c.Close()
+	for _, pr := range p.peers {
+		_ = pr.conn.Close()
 	}
 }
 
 // Records delivers a Record once every gateway has acknowledged a revoke.
 func (p *Plane) Records() <-chan Record { return p.records }
 
-// WaitGateways blocks until n gateways are registered.
+// WaitGateways blocks until n data-plane gateways (not replicas) are
+// registered.
 func (p *Plane) WaitGateways(n int, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		p.mu.Lock()
-		got := len(p.gws)
+		got := p.countKindLocked(peerGateway)
 		p.mu.Unlock()
 		if got >= n {
 			return true
@@ -215,6 +219,17 @@ func (p *Plane) WaitGateways(n int, timeout time.Duration) bool {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return false
+}
+
+// countKindLocked counts registered peers of kind k. Callers must hold p.mu.
+func (p *Plane) countKindLocked(k peerKind) int {
+	n := 0
+	for _, pr := range p.peers {
+		if pr.kind == k {
+			n++
+		}
+	}
+	return n
 }
 
 // serveGateway handles one inbound control connection, which is either a
@@ -235,27 +250,21 @@ func (p *Plane) serveGateway(c net.Conn) {
 		_ = c.Close()
 		return
 	}
-	isReplica := h.Role == "replica"
+	kind := peerGateway
+	if h.Role == "replica" {
+		kind = peerReplica
+	}
 
 	p.mu.Lock()
-	if isReplica {
-		p.replicas[h.GatewayID] = cc
-	} else {
-		p.gws[h.GatewayID] = cc
-	}
-	sync := p.syncSnapshotLocked()
+	p.peers[h.GatewayID] = peer{conn: cc, kind: kind}
 	p.mu.Unlock()
-	_ = cc.Send(control.TypeSync, sync)
+	_ = cc.Send(control.TypeSync, p.syncMessage())
 	_ = cc.Send(control.TypeHeartbeat, control.Heartbeat{At: time.Now()})
 
 	defer func() {
 		p.mu.Lock()
-		if isReplica {
-			if p.replicas[h.GatewayID] == cc {
-				delete(p.replicas, h.GatewayID)
-			}
-		} else if p.gws[h.GatewayID] == cc {
-			delete(p.gws, h.GatewayID)
+		if pr, ok := p.peers[h.GatewayID]; ok && pr.conn == cc {
+			delete(p.peers, h.GatewayID)
 		}
 		p.mu.Unlock()
 		_ = c.Close()
@@ -265,7 +274,7 @@ func (p *Plane) serveGateway(c net.Conn) {
 		if err != nil {
 			return
 		}
-		if isReplica {
+		if kind == peerReplica {
 			continue // a replica only ever reads Sync/Event/Heartbeat; it sends nothing
 		}
 		switch env.Type {
@@ -322,7 +331,7 @@ func (p *Plane) onUsage(u control.Usage) {
 		s = s[cut:]
 		p.samples[sid] = s
 		base := s[0].total
-		if total-base >= p.cfg.ThresholdBytes && !p.revoked[sid] {
+		if total-base >= p.cfg.ThresholdBytes && !p.store.Revoked(sid) {
 			toRevoke = append(toRevoke, sid)
 		}
 	}
@@ -336,22 +345,20 @@ func (p *Plane) onUsage(u control.Usage) {
 // Event: gateways (which must enforce it and ack) and replicas (which
 // mirror it but never ack). Callers must hold p.mu.
 func (p *Plane) allTargetsLocked() []*envelope.Conn {
-	targets := make([]*envelope.Conn, 0, len(p.gws)+len(p.replicas))
-	for _, c := range p.gws {
-		targets = append(targets, c)
-	}
-	for _, c := range p.replicas {
-		targets = append(targets, c)
+	targets := make([]*envelope.Conn, 0, len(p.peers))
+	for _, pr := range p.peers {
+		targets = append(targets, pr.conn)
 	}
 	return targets
 }
 
-// syncSnapshotLocked builds a Sync message from the current epoch/revoked
-// state. Callers must hold p.mu.
-func (p *Plane) syncSnapshotLocked() control.Sync {
-	out := make(map[string]control.SyncState, len(p.epochs))
-	for sid, epoch := range p.epochs {
-		out[sid] = control.SyncState{Epoch: epoch, Revoked: p.revoked[sid]}
+// syncMessage builds a Sync message from this plane's current policy
+// state.
+func (p *Plane) syncMessage() control.Sync {
+	snap := p.store.Snapshot()
+	out := make(map[string]control.SyncState, len(snap))
+	for sid, st := range snap {
+		out[sid] = control.SyncState{Epoch: st.Epoch, Revoked: st.Revoked}
 	}
 	return control.Sync{Sessions: out}
 }
@@ -367,21 +374,20 @@ func (p *Plane) revoke(sid, reason string, detectedAt time.Time) string {
 		return ""
 	}
 	p.mu.Lock()
-	if p.revoked[sid] && reason == "bulk-transfer-threshold" {
+	if p.store.Revoked(sid) && reason == "bulk-transfer-threshold" {
 		p.mu.Unlock()
 		return ""
 	}
-	p.revoked[sid] = true
-	p.epochs[sid]++
 	now := time.Now()
 	ev := control.Event{
-		ID: idgen.New(), SessionID: sid, Epoch: p.epochs[sid],
+		ID: idgen.New(), SessionID: sid, Epoch: p.store.Epoch(sid) + 1,
 		Action: control.ActionRevoke, Reason: reason,
 		IssuedAt: now, ExpiresAt: now.Add(p.cfg.EventTTL),
 	}
+	p.store.Apply(ev, now) // always Applied: Epoch is freshly computed as current+1
 	rec := &Record{
 		EventID: ev.ID, SessionID: sid, Reason: reason, Epoch: ev.Epoch,
-		DetectedAt: detectedAt, IssuedAt: now, Expected: len(p.gws),
+		DetectedAt: detectedAt, IssuedAt: now, Expected: p.countKindLocked(peerGateway),
 		Acks: map[string]control.Ack{},
 	}
 	p.pending[ev.ID] = rec
@@ -472,10 +478,7 @@ func (p *Plane) heartbeatLoop(ctx context.Context) {
 		case <-t.C:
 		}
 		p.mu.Lock()
-		targets := make([]*envelope.Conn, 0, len(p.gws))
-		for _, c := range p.gws {
-			targets = append(targets, c)
-		}
+		targets := p.allTargetsLocked()
 		p.mu.Unlock()
 		for _, c := range targets {
 			_ = c.Send(control.TypeHeartbeat, control.Heartbeat{At: time.Now()})

@@ -133,6 +133,21 @@ func TestEnforceClearsBindingSoRepeatedCallsAreNoop(t *testing.T) {
 	}
 }
 
+func TestActiveFlowsReflectsRegisteredBinding(t *testing.T) {
+	e := New(&fakeWG{}, &fakeNFT{}, &fakeConntrack{}, nil)
+	if got := e.ActiveFlows("s1"); got != 0 {
+		t.Fatalf("ActiveFlows before registration = %d, want 0", got)
+	}
+	e.RegisterPeer("s1", key(1), net.ParseIP("10.0.0.1"))
+	if got := e.ActiveFlows("s1"); got != 1 {
+		t.Fatalf("ActiveFlows after registration = %d, want 1", got)
+	}
+	_, _ = e.Enforce("s1")
+	if got := e.ActiveFlows("s1"); got != 0 {
+		t.Fatalf("ActiveFlows after Enforce = %d, want 0 (binding cleared)", got)
+	}
+}
+
 func TestEnforceStillBlocksAndFlushesWhenPeerRemovalFails(t *testing.T) {
 	wg := &fakeWG{removeErr: errors.New("netlink: no such peer")}
 	nft := &fakeNFT{}

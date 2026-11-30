@@ -26,11 +26,11 @@ func TestWALReplayRebuildsStateAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p2.revoked["s1"] {
+	if !p2.store.Revoked("s1") {
 		t.Fatal("restarted plane should recover revoked state from the WAL")
 	}
-	if p2.epochs["s1"] != p1.epochs["s1"] {
-		t.Fatalf("epoch mismatch: got %d, want %d", p2.epochs["s1"], p1.epochs["s1"])
+	if got, want := p2.store.Epoch("s1"), p1.store.Epoch("s1"); got != want {
+		t.Fatalf("epoch mismatch: got %d, want %d", got, want)
 	}
 }
 
@@ -66,7 +66,7 @@ func TestWALReplayIgnoresStaleDuplicateEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.revoked["s1"] {
+	if !p.store.Revoked("s1") {
 		t.Fatal("replay must keep the higher-epoch revoke, not the stale restore")
 	}
 }
