@@ -120,7 +120,7 @@ func (c *linuxConntrack) FlushIP(ip net.IP) error {
 	if v4 == nil {
 		return fmt.Errorf("wgenforcer: only IPv4 tunnel addresses are supported, got %s", ip)
 	}
-	addr := net.IP(v4)
+	addr := v4
 	var errs []error
 	if err := c.nfct.Delete(conntrack.Conntrack, conntrack.IPv4, conntrack.Con{
 		Origin: &conntrack.IPTuple{Src: &addr},
