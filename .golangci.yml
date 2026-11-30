@@ -25,6 +25,11 @@ linters:
     - unconvert
     - unparam
     - misspell
+    # gosec: security-specific static analysis (weak crypto/random, command
+    # injection, unsafe file permissions, etc). This project signs and
+    # verifies control-channel messages and session tokens, so this
+    # category matters more here than in a typical CLI.
+    - gosec
 
 linters-settings:
   govet:

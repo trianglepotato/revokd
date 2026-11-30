@@ -67,7 +67,7 @@ func runHA(trials int, leaseTTL, reportEvery time.Duration, out string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(out, b, 0o644); err != nil {
+	if err := os.WriteFile(out, b, 0o600); err != nil {
 		return err
 	}
 
